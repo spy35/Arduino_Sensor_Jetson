@@ -1,0 +1,962 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Arduino Sensor Telemetry — NVIDIA Jetson Orin Nano 실시간 원격 관제</title>
+  <meta name="description" content="NVIDIA Jetson Orin Nano에 연결된 아두이노(DHT11, HC-SR505, SCT-013-000)의 온도, 습도, 모션, 전류, 전력 값을 어디서나 웹에서 실시간으로 확인하는 원격 모니터링 시스템" />
+  <meta name="theme-color" content="#1a222e" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="센서 관제" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
+  <link rel="apple-touch-icon" href="/static/icon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css?v=5.0.0" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="top-header">
+      <div class="brand-group">
+        <div class="title-row">
+          <span class="jetson-badge">JETSON ORIN NANO</span>
+          <h1>Arduino Sensor Live Telemetry</h1>
+        </div>
+        <div class="brand-subtitle">
+          <span>어디서나 실시간 원격 센서 관제 (HTTPS / WebSocket)</span>
+          <span class="mono-tag" id="device-id-tag">jetson-orin-nano-01</span>
+          <span class="mono-tag" id="last-updated-tag">수신 대기 중...</span>
+        </div>
+      </div>
+
+      <div class="header-controls">
+        <div class="connection-indicator" id="ws-connection-badge">
+          <span class="status-dot" id="ws-status-dot"></span>
+          <span id="ws-status-text">실시간 연결 중...</span>
+        </div>
+        <button type="button" class="btn btn-alert-cfg" id="btn-alert-modal">
+          🔔 알림 기준 설정
+        </button>
+        <button type="button" class="btn btn-forecast-cfg" id="btn-forecast-modal">
+          🔮 예측 팝업 기준 설정
+        </button>
+        <button type="button" class="btn btn-remote" id="btn-remote-modal">
+          외부 접속 주소 / QR
+        </button>
+        <button type="button" class="btn btn-primary" id="btn-send-sample">
+          + 테스트 센서값 전송
+        </button>
+        <a href="/api/sensors/export.csv" class="btn" id="btn-export-csv" download>
+          CSV 다운로드
+        </a>
+      </div>
+    </header>
+
+    <!-- Jetson Orin Nano Hardware & Remote URL Strip -->
+    <section class="jetson-status-strip" aria-label="Jetson Orin Nano 시스템 및 원격 접속 상태">
+      <div class="jetson-strip-item">
+        <span class="strip-label">엣지 보드</span>
+        <span class="strip-value" id="jetson-model">NVIDIA Jetson Orin Nano</span>
+      </div>
+      <div class="jetson-strip-item">
+        <span class="strip-label">SoC 온도 · GPU 부하</span>
+        <span class="strip-value mono" id="jetson-soc-temp">--.- °C · GPU --%</span>
+      </div>
+      <div class="jetson-strip-item">
+        <span class="strip-label">통합 메모리 (RAM)</span>
+        <span class="strip-value mono" id="jetson-ram">-- / -- MB</span>
+      </div>
+      <div class="jetson-strip-item">
+        <span class="strip-label">내부망(Wi-Fi) 주소</span>
+        <span class="strip-value mono" id="jetson-lan-url">http://localhost:8000</span>
+      </div>
+      <div class="jetson-strip-item">
+        <span class="strip-label">외부 어디서나 접속 URL</span>
+        <a href="#" target="_blank" rel="noopener" class="strip-value mono strip-link" id="jetson-public-url">설정 확인 (클릭)</a>
+      </div>
+    </section>
+
+    <main>
+      <!-- Real-Time Anomaly Alert Status & Quick Controls Banner -->
+      <section class="alert-status-banner status-normal" id="live-alert-banner" role="region" aria-live="polite" aria-label="실시간 이상 감지 상태">
+        <div class="alert-banner-main">
+          <span class="alert-pulse-dot" id="alert-banner-dot"></span>
+          <div class="alert-banner-texts">
+            <div class="alert-banner-title" id="alert-banner-title">정상 범위 유지 중 (온도 · 습도 · 전력 실시간 감시 활성)</div>
+            <div class="alert-banner-sub" id="alert-banner-sub">평상시 기준 계산 중... (최근 센서 데이터 수집 대기)</div>
+          </div>
+        </div>
+        <div class="alert-banner-actions">
+          <button type="button" class="btn btn-sm" id="btn-toggle-sound" title="실시간 이상 감지 시 경고 비프음 켜기/끄기">
+            🔊 경고음 켜짐
+          </button>
+          <button type="button" class="btn btn-sm" id="btn-browser-notify" title="브라우저 백그라운드 알림 권한 허용">
+            📲 브라우저 알림 켜기
+          </button>
+          <div class="alert-test-group">
+            <select id="select-alert-test" aria-label="이상 알림 시뮬레이션 항목 선택">
+              <option value="temp_high">🔥 고온 이상 테스트</option>
+              <option value="temp_low">❄️ 저온 이상 테스트</option>
+              <option value="humi_high">💧 고습(과습) 테스트</option>
+              <option value="humi_low">🏜️ 저습(건조) 테스트</option>
+              <option value="power_high">⚡ 과전력 급증 테스트</option>
+              <option value="power_low">🔌 저전력 급감 테스트</option>
+            </select>
+            <button type="button" class="btn btn-sm btn-warn-outline" id="btn-run-alert-test">
+              알림 테스트
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5 Sensor Value Cards matching Arduino_Sensor.ino -->
+      <section class="metrics-grid" aria-label="실시간 센서 측정값">
+        <!-- 1. Temperature -->
+        <article class="metric-card" id="card-temperature">
+          <div>
+            <div class="metric-header">
+              <span class="metric-title">온도 (DHT11)</span>
+              <span class="metric-state-badge" id="badge-alert-temperature">정상</span>
+            </div>
+            <div class="metric-value-row">
+              <span class="metric-value" id="val-temperature">--.-</span>
+              <span class="metric-unit">°C</span>
+            </div>
+            <div class="metric-baseline-row" id="base-temperature">평상시 기준: --.-°C</div>
+          </div>
+          <div class="metric-footer">
+            <span id="stat-temp-minmax">최저 -- / 최고 --</span>
+            <span id="stat-temp-avg">평균 --°C</span>
+          </div>
+        </article>
+
+        <!-- 2. Humidity -->
+        <article class="metric-card" id="card-humidity">
+          <div>
+            <div class="metric-header">
+              <span class="metric-title">습도 (DHT11)</span>
+              <span class="metric-state-badge" id="badge-alert-humidity">정상</span>
+            </div>
+            <div class="metric-value-row">
+              <span class="metric-value" id="val-humidity">--.-</span>
+              <span class="metric-unit">%</span>
+            </div>
+            <div class="metric-baseline-row" id="base-humidity">평상시 기준: --.-%</div>
+          </div>
+          <div class="metric-footer">
+            <span id="stat-humi-minmax">최저 -- / 최고 --</span>
+            <span id="stat-humi-avg">평균 --%</span>
+          </div>
+        </article>
+
+        <!-- 3. PIR Motion -->
+        <article class="metric-card" id="card-motion">
+          <div>
+            <div class="metric-header">
+              <span class="metric-title">움직임 감지 (HC-SR505)</span>
+              <span class="pin-badge">D3 · 상시 래치</span>
+            </div>
+            <div class="metric-value-row">
+              <span class="motion-state-pill" id="val-motion-pill">대기 중 (0)</span>
+            </div>
+            <div class="metric-baseline-row">2초 주기 모션 이벤트 감시</div>
+          </div>
+          <div class="metric-footer">
+            <span id="stat-motion-count">누적 감지 0회</span>
+            <span id="stat-motion-raw">플래그: 0</span>
+          </div>
+        </article>
+
+        <!-- 4. RMS Current -->
+        <article class="metric-card" id="card-current">
+          <div>
+            <div class="metric-header">
+              <span class="metric-title">실효 전류 (SCT-013)</span>
+              <span class="pin-badge">A0 · 1.0s</span>
+            </div>
+            <div class="metric-value-row">
+              <span class="metric-value" id="val-current">-.__</span>
+              <span class="metric-unit">A</span>
+            </div>
+            <div class="metric-baseline-row">220V 환산 전류 측정</div>
+          </div>
+          <div class="metric-footer">
+            <span id="stat-current-max">최대 -- A</span>
+            <span>노이즈 컷 &lt;0.05A</span>
+          </div>
+        </article>
+
+        <!-- 5. Apparent Power -->
+        <article class="metric-card" id="card-power">
+          <div>
+            <div class="metric-header">
+              <span class="metric-title">소비 전력 (220V 기준)</span>
+              <span class="metric-state-badge" id="badge-alert-power">정상</span>
+            </div>
+            <div class="metric-value-row">
+              <span class="metric-value" id="val-power">---.-</span>
+              <span class="metric-unit">W</span>
+            </div>
+            <div class="metric-baseline-row" id="base-power">평상시 기준: --.-W</div>
+          </div>
+          <div class="metric-footer">
+            <span id="stat-power-max">피크 -- W</span>
+            <span id="stat-energy-wh">누적 -- Wh</span>
+          </div>
+        </article>
+      </section>
+
+      <!-- Motion-Triggered Jetson Live Camera & YOLO26n Multi-Person Detection Section -->
+      <section class="camera-section" id="camera-section" aria-label="모션 감지 및 YOLO26n 실시간 사람 감지 카메라 관제">
+        <div class="panel-card camera-shell-card" id="camera-shell-card">
+          <div class="camera-top-bar">
+            <div class="camera-title-group">
+              <div class="camera-badge-row">
+                <span class="cam-live-pill standby" id="cam-status-pill">⚪ 모션 대기 중 (절전 모드)</span>
+                <span class="gpu-accel-badge" id="cam-yolo-badge">YOLO26n · Tensor Core FP16</span>
+                <span class="mono-tag" id="cam-device-tag">카메라 탐색 중...</span>
+                <span class="mono-tag" id="cam-trigger-stat">모션 자동 기동 0회</span>
+              </div>
+              <h2 class="panel-title">HC-SR505 모션 연동 · YOLO26n 다중 사람 감지 카메라</h2>
+              <p class="panel-subtitle">
+                Jetson Orin Nano의 CUDA / Tensor Core 가속 <code>YOLO26n</code> 모델이 카메라 영상에서 <strong>오직 사람(Person)만 다중 감지</strong>하여 인원수와 위치를 실시간으로 표시합니다
+              </p>
+            </div>
+
+            <div class="camera-controls-row">
+              <label class="cfg-switch-label cam-auto-switch">
+                <input type="checkbox" id="cam-auto-motion" checked />
+                <span>모션 자동 실행</span>
+              </label>
+              <label class="cfg-switch-label cam-auto-switch">
+                <input type="checkbox" id="cam-yolo-toggle" checked />
+                <span>YOLO26n 사람 감지</span>
+              </label>
+              <select id="cam-conf-select" class="cfg-select" aria-label="YOLO26n 사람 감지 민감도">
+                <option value="0.25">민감 (25%)</option>
+                <option value="0.36" selected>표준 (36%)</option>
+                <option value="0.50">엄격 (50%)</option>
+              </select>
+              <select id="cam-hold-select" class="cfg-select" aria-label="모션 후 카메라 유지 시간">
+                <option value="15">감지 후 15초 유지</option>
+                <option value="30" selected>감지 후 30초 유지</option>
+                <option value="60">감지 후 60초 유지</option>
+                <option value="180">감지 후 3분 유지</option>
+                <option value="always">상시 켜기 (연속)</option>
+              </select>
+              <button type="button" class="btn btn-sm btn-primary" id="btn-cam-toggle">
+                📹 카메라 켜기
+              </button>
+              <button type="button" class="btn btn-sm" id="btn-cam-snapshot">
+                📸 사진 캡처
+              </button>
+            </div>
+          </div>
+
+          <div class="camera-content-grid">
+            <!-- Live 16:9 HD Stream Viewport -->
+            <div class="cam-viewport" id="cam-viewport">
+              <img id="cam-live-img" class="cam-live-img" alt="Jetson 실시간 카메라 스트림" hidden />
+
+              <div class="cam-hud-top" id="cam-hud-top" hidden>
+                <span class="cam-rec-dot"></span>
+                <span id="cam-hud-label">LIVE · 1280×720 HD</span>
+              </div>
+
+              <!-- Real-time Korean Person Presence Banner on Video -->
+              <div class="cam-person-banner none" id="cam-person-banner" hidden>
+                <span class="cam-person-dot"></span>
+                <span id="cam-person-banner-text">카메라 내 사람 탐색 중 (0명)</span>
+              </div>
+
+              <!-- Real-time Welcome / Intruder / Face Enrollment Banner on Video -->
+              <div class="cam-face-banner" id="cam-face-banner" hidden>
+                <span id="cam-face-banner-text"></span>
+              </div>
+
+              <button type="button" class="cam-fullscreen-btn" id="btn-cam-fullscreen" hidden title="전체 화면으로 보기">
+                ⛶ 전체화면
+              </button>
+
+              <div class="cam-standby-placeholder" id="cam-standby-box">
+                <div class="cam-standby-icon">📷</div>
+                <div class="cam-standby-title" id="cam-standby-title">움직임 감지 대기 중 (카메라 절전 상태)</div>
+                <p class="cam-standby-desc" id="cam-standby-desc">
+                  HC-SR505 센서에서 움직임(<code>motion = 1</code>)이 감지되면 자동으로 카메라와 <strong>YOLO26n 사람 감지 엔진</strong>이 실행됩니다.
+                </p>
+                <button type="button" class="btn btn-sm btn-remote" id="btn-cam-quick-start">
+                  지금 바로 수동으로 화면 켜기
+                </button>
+              </div>
+            </div>
+
+            <!-- Right Column: Multi-Person Live Status Card + Recent Snapshots -->
+            <div class="cam-side-column">
+              <div class="person-detect-card" id="person-detect-card">
+                <div class="person-card-top">
+                  <div>
+                    <div class="strip-label">YOLO26n 실시간 사람 감지 상태</div>
+                    <div class="person-status-headline" id="person-status-headline">카메라 대기 중</div>
+                  </div>
+                  <div class="person-count-box">
+                    <span class="person-count-num" id="person-count-num">0</span>
+                    <span class="person-count-unit">명</span>
+                  </div>
+                </div>
+                <div class="person-tags-list" id="person-tags-list">
+                  <span class="person-chip muted">감지된 인원 없음</span>
+                </div>
+                <div class="person-card-meta">
+                  <span id="person-yolo-perf">가속기 준비 중...</span>
+                  <span id="person-peak-stat">최대 동시 0명</span>
+                </div>
+              </div>
+
+              <div class="cam-snapshots-panel">
+                <div class="cam-snap-header">
+                  <span class="fcard-title">🖼️ 최근 사람·모션 포착 스냅샷</span>
+                  <span class="strip-label" id="cam-last-motion-label">최근 감지: --:--:--</span>
+                </div>
+                <div class="cam-snapshots-grid" id="cam-snapshots-grid">
+                  <div class="cam-snap-empty">사람이나 움직임이 감지되면 바운딩 박스가 표시된 사진이 자동 저장됩니다.</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Face Continuous Burst Capture Enrollment & Registered Users Panel -->
+          <div class="face-enroll-panel" id="face-enroll-panel">
+            <div class="face-enroll-top">
+              <div>
+                <div class="fcard-title">👤 얼굴 인식 등록 (연속 촬영 학습) &amp; 출입 인원 관리</div>
+                <p class="panel-subtitle" id="face-system-sub">
+                  이름을 입력하고 연속 촬영을 누르면 카메라가 자동으로 12장을 촬영해 얼굴을 학습합니다. 학습된 얼굴은 <strong>환영합니다</strong>, 미등록 얼굴은 <strong>침입자 경고</strong>가 표시됩니다.
+                </p>
+              </div>
+              <form class="face-enroll-form" id="form-face-enroll">
+                <input
+                  type="text"
+                  id="input-face-name"
+                  placeholder="사용자 이름 입력 (예: 홍길동)"
+                  maxlength="32"
+                  required
+                />
+                <select id="select-face-count" class="cfg-select" aria-label="연속 촬영 장수">
+                  <option value="10">10장 촬영</option>
+                  <option value="12" selected>12장 촬영 (권장)</option>
+                  <option value="15">15장 촬영</option>
+                </select>
+                <button type="submit" class="btn btn-sm btn-gpu" id="btn-start-face-enroll">
+                  📸 연속 촬영 등록 시작
+                </button>
+                <button type="button" class="btn btn-sm btn-warn-outline" id="btn-cancel-face-enroll" hidden>
+                  취소
+                </button>
+              </form>
+            </div>
+
+            <!-- Live Burst Capture Progress Bar -->
+            <div class="face-enroll-progress-wrap" id="face-enroll-progress-wrap" hidden>
+              <div class="face-progress-header">
+                <span id="face-progress-msg">카메라 정면을 바라봐 주세요...</span>
+                <strong id="face-progress-count">0 / 12장</strong>
+              </div>
+              <div class="face-progress-track">
+                <div class="face-progress-fill" id="face-progress-fill" style="width: 0%"></div>
+              </div>
+            </div>
+
+            <!-- Registered Users Chip List -->
+            <div class="registered-faces-list" id="registered-faces-list">
+              <div class="face-empty-hint">등록된 사용자가 아직 없습니다. 위 입력창에 이름을 넣고 [📸 연속 촬영 등록 시작]을 눌러 첫 얼굴을 학습시켜 보세요.</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Real-Time Charts -->
+      <section class="charts-grid" aria-label="시계열 센서 그래프">
+        <div class="panel-card">
+          <div class="panel-header">
+            <div>
+              <h2 class="panel-title">온도 · 습도 실시간 추이</h2>
+              <p class="panel-subtitle">DHT11 센서 2초 주기 시계열 데이터 (최근 90 샘플)</p>
+            </div>
+            <div class="chart-legend">
+              <span class="legend-item">
+                <span class="legend-swatch" style="background: hsl(14, 82%, 52%)"></span>온도 (°C)
+              </span>
+              <span class="legend-item">
+                <span class="legend-swatch" style="background: hsl(204, 86%, 44%)"></span>습도 (%)
+              </span>
+            </div>
+          </div>
+          <div class="canvas-wrap">
+            <canvas id="chart-climate"></canvas>
+          </div>
+        </div>
+
+        <div class="panel-card">
+          <div class="panel-header">
+            <div>
+              <h2 class="panel-title">소비 전력 · 전류 및 모션 감지</h2>
+              <p class="panel-subtitle">SCT-013-000 전력(W) / 전류(A) 및 HC-SR505 감지 시점 표시</p>
+            </div>
+            <div class="chart-legend">
+              <span class="legend-item">
+                <span class="legend-swatch" style="background: hsl(36, 90%, 46%)"></span>전력 (W)
+              </span>
+              <span class="legend-item">
+                <span class="legend-swatch" style="background: hsl(152, 68%, 36%)"></span>모션 감지 (1)
+              </span>
+            </div>
+          </div>
+          <div class="canvas-wrap">
+            <canvas id="chart-power"></canvas>
+          </div>
+        </div>
+      </section>
+
+      <!-- NVIDIA Jetson Orin Nano CUDA Tensor-Core LSTM 1-Hour Forecast Section -->
+      <section class="forecast-section" id="forecast-section" aria-label="Jetson CUDA LSTM 근미래 센서 예측">
+        <div class="panel-card forecast-shell-card">
+          <div class="forecast-top-bar">
+            <div class="forecast-title-block">
+              <div class="forecast-badge-row">
+                <span class="gpu-accel-badge" id="lstm-accel-badge">CUDA 13.2 · TENSOR CORE FP16</span>
+                <span class="mono-tag" id="lstm-gpu-stat-tag">Orin GPU --% · 추론 --ms</span>
+                <span class="mono-tag" id="lstm-train-stat-tag">학습 대기 중...</span>
+              </div>
+              <h2 class="panel-title forecast-heading">
+                Attention-LSTM 근미래 센서 예측 관제 (<span id="forecast-horizon-label">향후 60분</span>)
+              </h2>
+              <p class="panel-subtitle">
+                현재 실시간 센서값과 과거 시계열 패턴을 Jetson Orin Nano GPU(32-경로 병렬 MC-Dropout LSTM)로 분석해 근미래 추이와 90% 신뢰구간을 실시간 예측합니다
+              </p>
+            </div>
+
+            <div class="forecast-controls-wrap">
+              <div class="horizon-tabs" role="group" aria-label="예측 시간 범위 선택">
+                <button type="button" class="horizon-tab" data-horizon="15">15분</button>
+                <button type="button" class="horizon-tab" data-horizon="30">30분</button>
+                <button type="button" class="horizon-tab active" data-horizon="60">1시간</button>
+                <button type="button" class="horizon-tab" data-horizon="120">2시간</button>
+              </div>
+              <button type="button" class="btn btn-sm btn-gpu" id="btn-retrain-lstm" title="현재 축적된 전체 센서 데이터로 Jetson GPU에서 즉시 재학습">
+                🚀 GPU 즉시 재학습
+              </button>
+              <button type="button" class="btn btn-sm" id="btn-open-forecast-cfg-inline">
+                🎯 예측 기준값 설정
+              </button>
+              <div class="alert-test-group">
+                <select id="select-forecast-test" aria-label="예측 경고 팝업창 테스트 시나리오">
+                  <option value="temp_high">🔮 고온 예측 팝업 테스트</option>
+                  <option value="temp_low">🔮 저온 예측 팝업 테스트</option>
+                  <option value="humi_high">🔮 고습 예측 팝업 테스트</option>
+                  <option value="humi_low">🔮 저습 예측 팝업 테스트</option>
+                  <option value="power_high">🔮 과전력 예측 팝업 테스트</option>
+                  <option value="power_low">🔮 저전력 예측 팝업 테스트</option>
+                </select>
+                <button type="button" class="btn btn-sm btn-forecast-test" id="btn-run-forecast-test">
+                  팝업 테스트
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 3 Metric Forecast Summary Cards -->
+          <div class="forecast-cards-grid">
+            <div class="forecast-metric-card" id="fcard-temperature">
+              <div class="fcard-header">
+                <span class="fcard-title">🌡️ 온도 예측 추이</span>
+                <span class="fcard-badge" id="fbadge-temperature">안정 예상</span>
+              </div>
+              <div class="fcard-steps">
+                <div class="fstep"><span>현재</span><strong id="fval-temp-now">--.-°C</strong></div>
+                <div class="fstep-arrow">→</div>
+                <div class="fstep"><span>+15분</span><strong id="fval-temp-15m">--.-°C</strong></div>
+                <div class="fstep"><span>+30분</span><strong id="fval-temp-30m">--.-°C</strong></div>
+                <div class="fstep highlight"><span id="flbl-temp-end">+60분</span><strong id="fval-temp-end">--.-°C</strong></div>
+              </div>
+              <div class="fcard-footer">
+                <span id="frange-temperature">예상 범위: --.- ~ --.-°C</span>
+                <span id="flimit-temperature">팝업 기준: 18.0~32.0°C</span>
+              </div>
+            </div>
+
+            <div class="forecast-metric-card" id="fcard-humidity">
+              <div class="fcard-header">
+                <span class="fcard-title">💧 습도 예측 추이</span>
+                <span class="fcard-badge" id="fbadge-humidity">안정 예상</span>
+              </div>
+              <div class="fcard-steps">
+                <div class="fstep"><span>현재</span><strong id="fval-humi-now">--.-%</strong></div>
+                <div class="fstep-arrow">→</div>
+                <div class="fstep"><span>+15분</span><strong id="fval-humi-15m">--.-%</strong></div>
+                <div class="fstep"><span>+30분</span><strong id="fval-humi-30m">--.-%</strong></div>
+                <div class="fstep highlight"><span id="flbl-humi-end">+60분</span><strong id="fval-humi-end">--.-%</strong></div>
+              </div>
+              <div class="fcard-footer">
+                <span id="frange-humidity">예상 범위: --.- ~ --.-%</span>
+                <span id="flimit-humidity">팝업 기준: 20~70%</span>
+              </div>
+            </div>
+
+            <div class="forecast-metric-card" id="fcard-power">
+              <div class="fcard-header">
+                <span class="fcard-title">⚡ 소비 전력 예측 추이</span>
+                <span class="fcard-badge" id="fbadge-power">안정 예상</span>
+              </div>
+              <div class="fcard-steps">
+                <div class="fstep"><span>현재</span><strong id="fval-power-now">--.-W</strong></div>
+                <div class="fstep-arrow">→</div>
+                <div class="fstep"><span>+15분</span><strong id="fval-power-15m">--.-W</strong></div>
+                <div class="fstep"><span>+30분</span><strong id="fval-power-30m">--.-W</strong></div>
+                <div class="fstep highlight"><span id="flbl-power-end">+60분</span><strong id="fval-power-end">--.-W</strong></div>
+              </div>
+              <div class="fcard-footer">
+                <span id="frange-power">예상 피크: --.-W</span>
+                <span id="flimit-power">팝업 상한: 250W</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Past + Future Multi-Horizon Forecast Charts -->
+          <div class="forecast-charts-grid">
+            <div class="forecast-chart-box">
+              <div class="panel-header">
+                <div>
+                  <h3 class="panel-title">온도 · 습도 과거 추이 및 향후 LSTM 예측 곡선</h3>
+                  <p class="panel-subtitle">실선: 최근 실측치 · 점선 및 음영: 향후 LSTM 예측치 및 P10~P90 신뢰구간</p>
+                </div>
+                <div class="chart-legend">
+                  <span class="legend-item"><span class="legend-swatch" style="background: hsl(14, 82%, 52%)"></span>온도 예측</span>
+                  <span class="legend-item"><span class="legend-swatch" style="background: hsl(204, 86%, 44%)"></span>습도 예측</span>
+                </div>
+              </div>
+              <div class="canvas-wrap">
+                <canvas id="chart-forecast-climate"></canvas>
+              </div>
+            </div>
+
+            <div class="forecast-chart-box">
+              <div class="panel-header">
+                <div>
+                  <h3 class="panel-title">소비 전력 과거 추이 및 향후 LSTM 예측 곡선</h3>
+                  <p class="panel-subtitle">점선: 향후 소비 전력 예측(W) · 적색 파선: 예측 경보 상한선</p>
+                </div>
+                <div class="chart-legend">
+                  <span class="legend-item"><span class="legend-swatch" style="background: hsl(262, 76%, 54%)"></span>전력 예측 (W)</span>
+                  <span class="legend-item"><span class="legend-swatch" style="background: hsla(0, 80%, 52%, 0.7)"></span>임계 상한</span>
+                </div>
+              </div>
+              <div class="canvas-wrap">
+                <canvas id="chart-forecast-power"></canvas>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Real-Time Anomaly Alert History Log Panel -->
+      <section class="alert-history-section" aria-label="실시간 이상 알림 발생 이력">
+        <div class="panel-card">
+          <div class="panel-header">
+            <div>
+              <h2 class="panel-title">실시간 이상 감지 알림 로그 (온도 · 습도 · 전력)</h2>
+              <p class="panel-subtitle">평상시 평균 대비 급변하거나 설정된 상·하한 임계값을 벗어난 시각과 원인이 실시간으로 기록됩니다</p>
+            </div>
+            <div class="alert-log-controls">
+              <span class="mono-tag" id="alert-count-badge">알림 0건</span>
+              <button type="button" class="btn btn-sm" id="btn-open-alert-cfg-inline">기준값 조절</button>
+              <button type="button" class="btn btn-sm" id="btn-clear-alerts">기록 비우기</button>
+            </div>
+          </div>
+          <div class="alert-log-list" id="alert-log-list" role="log" aria-live="polite">
+            <div class="alert-empty-state">아직 발생한 이상 알림이 없습니다. 센서 값이 평상시보다 너무 높거나 낮아지면 이곳과 화면 우측 상단에 즉시 표시됩니다.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Serial Stream Log & Remote Access Quick Start -->
+      <section class="bottom-grid" aria-label="시리얼 패킷 로그 및 어디서나 웹 접속 가이드">
+        <div class="panel-card">
+          <div class="panel-header">
+            <div>
+              <h2 class="panel-title">수신 시리얼 패킷 스트림 (9600 bps CSV)</h2>
+              <p class="panel-subtitle">포맷: <code>온도,습도,모션,전류,전력</code> (예: <code>26.00,31.00,0,1.25,275.00</code>)</p>
+            </div>
+            <span class="mono-tag" id="total-samples-badge">총 0건 수신</span>
+          </div>
+          <div class="serial-console" id="serial-console-list" role="log" aria-live="polite">
+            <div class="serial-line">
+              <span class="serial-time">--:--:--</span>
+              <span class="serial-raw">데이터 수신 대기 중...</span>
+              <span class="serial-parsed">jetson_uploader.py를 실행하세요</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel-card">
+          <div class="panel-header">
+            <div>
+              <h2 class="panel-title">어디서나 웹에서 확인하기 (Tailscale / Cloudflare 설정)</h2>
+              <p class="panel-subtitle">공유기 포트포워딩 없이 스마트폰 LTE/5G·외부 PC에서 접속하는 명령어</p>
+            </div>
+          </div>
+          <div class="guide-steps">
+            <div class="guide-step">
+              <div class="guide-step-title">방법 A [가장 간편 · 도메인 구매 불필요] Tailscale Funnel 영구 고정 주소</div>
+              <p>무료로 <code>https://장비명.tailxxxx.ts.net</code> 고정 웹 사이트 주소가 생성되며 재부팅해도 유지됩니다.</p>
+              <div class="cmd-box">chmod +x setup_remote_access.sh
+./setup_remote_access.sh --tailscale-funnel</div>
+            </div>
+            <div class="guide-step">
+              <div class="guide-step-title">방법 B [보유 도메인 연결] Cloudflare 고정 터널 (Zero Trust)</div>
+              <p>본인 도메인(예: <code>https://sensor.내도메인.com</code>)을 Jetson에 영구 연결합니다.</p>
+              <div class="cmd-box">./setup_remote_access.sh --cloudflare-token &lt;터널토큰&gt; --domain https://sensor.example.com</div>
+            </div>
+            <div class="guide-step">
+              <div class="guide-step-title">방법 C [가입/도메인 없이 즉시] Cloudflare 무료 외부 터널 상시 실행</div>
+              <p>계정 없이 즉시 <code>https://xxxx.trycloudflare.com</code> 외부 주소를 발급받아 실행합니다.</p>
+              <div class="cmd-box">./setup_remote_access.sh --cloudflare-quick
+./setup_remote_access.sh --status</div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Smartphone QR & Remote Access URL Modal -->
+  <div class="modal-backdrop" id="remote-modal" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="remote-modal-title">
+      <div class="modal-header">
+        <div>
+          <h3 id="remote-modal-title">스마트폰 · 외부 네트워크 웹 접속</h3>
+          <p class="panel-subtitle" id="remote-modal-subtitle">QR 코드를 스캔하거나 주소를 복사해 어디서나 접속하세요</p>
+        </div>
+        <button type="button" class="btn-close" id="btn-close-modal" aria-label="닫기">✕</button>
+      </div>
+
+      <div class="qr-box">
+        <img id="remote-qr-img" alt="접속 주소 QR 코드" width="184" height="184" />
+      </div>
+
+      <div class="url-row">
+        <div class="url-label-row">
+          <span class="strip-label" id="modal-primary-label">현재 추천 접속 주소</span>
+          <span class="mono-tag" id="modal-provider-badge">자동 감지</span>
+        </div>
+        <div class="url-copy-group">
+          <input type="text" id="modal-primary-url" readonly />
+          <button type="button" class="btn btn-primary" id="btn-copy-url">복사</button>
+          <button type="button" class="btn" id="btn-share-url" hidden>공유</button>
+        </div>
+      </div>
+
+      <div class="modal-tip" id="modal-setup-tip">
+        💡 스마트폰 Safari/Chrome에서 접속한 뒤 <strong>"홈 화면에 추가"</strong>를 누르면 전용 센서 모니터링 앱처럼 한 번에 열 수 있습니다.
+      </div>
+    </div>
+  </div>
+
+  <!-- Alert Threshold & Baseline Settings Modal -->
+  <div class="modal-backdrop" id="alert-config-modal" hidden>
+    <div class="modal-card modal-card-wide" role="dialog" aria-modal="true" aria-labelledby="alert-modal-title">
+      <div class="modal-header">
+        <div>
+          <h3 id="alert-modal-title">실시간 이상 감지 및 알림 기준 설정</h3>
+          <p class="panel-subtitle">온습도·전력이 평상시 평균이나 안전 상·하한을 벗어날 때 즉시 웹 알림을 띄웁니다</p>
+        </div>
+        <button type="button" class="btn-close" id="btn-close-alert-modal" aria-label="닫기">✕</button>
+      </div>
+
+      <div class="baseline-preview-box" id="modal-baseline-preview">
+        <div>
+          <div class="strip-label">현재 학습된 평상시 평균 (최근 정상 데이터 기준)</div>
+          <div class="baseline-preview-values" id="modal-baseline-values">온도 --.-°C · 습도 --.-% · 전력 --.-W</div>
+        </div>
+        <button type="button" class="btn btn-sm btn-remote" id="btn-calibrate-baseline">
+          🎯 현재 평상시 값으로 자동 맞춤
+        </button>
+      </div>
+
+      <form id="form-alert-config" class="alert-config-form">
+        <div class="cfg-top-row">
+          <label class="cfg-switch-label">
+            <input type="checkbox" id="cfg-alerts-enabled" checked />
+            <span>실시간 웹 알림 활성화</span>
+          </label>
+          <div class="cfg-inline-field">
+            <label for="cfg-mode">감지 방식</label>
+            <select id="cfg-mode">
+              <option value="hybrid">평상시 편차 + 상·하한 동시 감시 (권장)</option>
+              <option value="baseline">평상시 평균 대비 급변만 감시</option>
+              <option value="threshold">지정 상·하한 임계값만 감시</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="cfg-grid-two">
+          <div class="cfg-field">
+            <label for="cfg-baseline-window">평상시 평균 산출 구간 (최근 샘플 수)</label>
+            <input type="number" id="cfg-baseline-window" min="5" max="600" step="5" value="60" />
+          </div>
+          <div class="cfg-field">
+            <label for="cfg-cooldown-sec">동일 알림 재발생 대기시간 (초)</label>
+            <input type="number" id="cfg-cooldown-sec" min="4" max="600" step="1" value="20" />
+          </div>
+        </div>
+
+        <div class="cfg-metric-group">
+          <div class="cfg-metric-title">🌡️ 온도 알림 기준 (°C)</div>
+          <div class="cfg-grid-three">
+            <div class="cfg-field">
+              <label for="cfg-temp-min">하한 (너무 낮음)</label>
+              <input type="number" id="cfg-temp-min" step="0.5" value="18.0" />
+            </div>
+            <div class="cfg-field">
+              <label for="cfg-temp-max">상한 (너무 높음)</label>
+              <input type="number" id="cfg-temp-max" step="0.5" value="34.0" />
+            </div>
+            <div class="cfg-field">
+              <label for="cfg-temp-delta">평상시 대비 허용 편차 (±°C)</label>
+              <input type="number" id="cfg-temp-delta" min="0.5" max="30" step="0.5" value="3.0" />
+            </div>
+          </div>
+        </div>
+
+        <div class="cfg-metric-group">
+          <div class="cfg-metric-title">💧 습도 알림 기준 (%)</div>
+          <div class="cfg-grid-three">
+            <div class="cfg-field">
+              <label for="cfg-humi-min">하한 (너무 건조)</label>
+              <input type="number" id="cfg-humi-min" min="0" max="100" step="1" value="20" />
+            </div>
+            <div class="cfg-field">
+              <label for="cfg-humi-max">상한 (너무 습함)</label>
+              <input type="number" id="cfg-humi-max" min="0" max="100" step="1" value="70" />
+            </div>
+            <div class="cfg-field">
+              <label for="cfg-humi-delta">평상시 대비 허용 편차 (±%p)</label>
+              <input type="number" id="cfg-humi-delta" min="2" max="60" step="1" value="12" />
+            </div>
+          </div>
+        </div>
+
+        <div class="cfg-metric-group">
+          <div class="cfg-metric-title">⚡ 소비 전력 알림 기준 (W)</div>
+          <div class="cfg-grid-four">
+            <div class="cfg-field">
+              <label for="cfg-power-min">하한 (0=꺼짐 허용)</label>
+              <input type="number" id="cfg-power-min" min="0" step="5" value="0" />
+            </div>
+            <div class="cfg-field">
+              <label for="cfg-power-max">상한 (과부하)</label>
+              <input type="number" id="cfg-power-max" min="5" step="10" value="250" />
+            </div>
+            <div class="cfg-field">
+              <label for="cfg-power-delta-high">평상시 대비 급증 (+W)</label>
+              <input type="number" id="cfg-power-delta-high" min="5" step="5" value="100" />
+            </div>
+            <div class="cfg-field">
+              <label for="cfg-power-delta-low">평상시 대비 급감 (-W)</label>
+              <input type="number" id="cfg-power-delta-low" min="5" step="5" value="40" />
+            </div>
+          </div>
+        </div>
+
+        <div class="cfg-modal-footer">
+          <span class="cfg-save-status" id="cfg-save-status"></span>
+          <div class="cfg-footer-btns">
+            <button type="button" class="btn" id="btn-cancel-alert-cfg">취소</button>
+            <button type="submit" class="btn btn-primary">저장 및 실시간 적용</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Predictive Breach Warning Center Popup Modal -->
+  <div class="modal-backdrop popup-alert-backdrop" id="forecast-popup-modal" hidden>
+    <div class="modal-card modal-card-popup" role="alertdialog" aria-modal="true" aria-labelledby="forecast-popup-title">
+      <div class="popup-alert-header">
+        <div class="popup-alert-icon">🔮</div>
+        <div class="popup-alert-head-text">
+          <span class="popup-kicker">JETSON ORIN NANO · AI PREDICTIVE ALERT</span>
+          <h3 id="forecast-popup-title">근미래 센서 예측치 임계값 이탈 경보!</h3>
+        </div>
+        <button type="button" class="btn-close" id="btn-close-forecast-popup" aria-label="팝업 닫기">✕</button>
+      </div>
+
+      <p class="popup-lead" id="forecast-popup-lead">
+        Attention-LSTM 시계열 예측 결과, 앞으로 설정된 시간 내에 센서 값이 안전 기준을 벗어날 것으로 예측되었습니다.
+      </p>
+
+      <div class="popup-breach-list" id="forecast-popup-list"></div>
+
+      <div class="popup-actions-footer">
+        <button type="button" class="btn btn-sm" id="btn-popup-snooze">
+          🔕 10분간 동일 예측 팝업 숨김
+        </button>
+        <div class="popup-right-btns">
+          <button type="button" class="btn btn-sm" id="btn-popup-open-cfg">
+            임계값 변경
+          </button>
+          <button type="button" class="btn btn-primary" id="btn-popup-goto-chart">
+            예측 그래프 확인
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Forecast Horizon & Popup Threshold Configuration Modal -->
+  <div class="modal-backdrop" id="forecast-config-modal" hidden>
+    <div class="modal-card modal-card-wide" role="dialog" aria-modal="true" aria-labelledby="forecast-cfg-title">
+      <div class="modal-header">
+        <div>
+          <h3 id="forecast-cfg-title">🔮 LSTM 근미래 예측 및 경고 팝업 기준 설정</h3>
+          <p class="panel-subtitle">예측값이 아래 지정한 값보다 너무 높거나 낮아질 것으로 예상되면 웹 화면에 즉시 경고 팝업창을 띄웁니다</p>
+        </div>
+        <button type="button" class="btn-close" id="btn-close-forecast-cfg" aria-label="닫기">✕</button>
+      </div>
+
+      <form id="form-forecast-config" class="alert-config-form">
+        <div class="cfg-top-row">
+          <label class="cfg-switch-label">
+            <input type="checkbox" id="fcfg-alerts-enabled" checked />
+            <span>근미래 예측 이상 감시 활성화</span>
+          </label>
+          <label class="cfg-switch-label">
+            <input type="checkbox" id="fcfg-popup-enabled" checked />
+            <span>이상 예측 시 화면 중앙 팝업창 자동 표시</span>
+          </label>
+        </div>
+
+        <div class="cfg-grid-two">
+          <div class="cfg-field">
+            <label for="fcfg-horizon">기본 예측 시간 범위 (분)</label>
+            <select id="fcfg-horizon" class="cfg-select">
+              <option value="15">향후 15분 예측</option>
+              <option value="30">향후 30분 예측</option>
+              <option value="60" selected>향후 60분 (1시간) 예측</option>
+              <option value="120">향후 120분 (2시간) 예측</option>
+            </select>
+          </div>
+          <div class="cfg-field">
+            <label for="fcfg-cooldown-sec">동일 예측 팝업 재표시 대기시간 (초)</label>
+            <input type="number" id="fcfg-cooldown-sec" min="10" max="3600" step="10" value="90" />
+          </div>
+        </div>
+
+        <div class="cfg-metric-group">
+          <div class="cfg-metric-title">🌡️ 온도 예측 팝업 기준 (°C)</div>
+          <div class="cfg-grid-two">
+            <div class="cfg-field">
+              <label for="fcfg-temp-min">예측 하한 (이 값보다 낮아질 것으로 예측 시 팝업)</label>
+              <input type="number" id="fcfg-temp-min" step="0.5" value="18.0" />
+            </div>
+            <div class="cfg-field">
+              <label for="fcfg-temp-max">예측 상한 (이 값보다 높아질 것으로 예측 시 팝업)</label>
+              <input type="number" id="fcfg-temp-max" step="0.5" value="32.0" />
+            </div>
+          </div>
+        </div>
+
+        <div class="cfg-metric-group">
+          <div class="cfg-metric-title">💧 습도 예측 팝업 기준 (%)</div>
+          <div class="cfg-grid-two">
+            <div class="cfg-field">
+              <label for="fcfg-humi-min">예측 하한 (건조 도달 예상 시 팝업)</label>
+              <input type="number" id="fcfg-humi-min" min="0" max="100" step="1" value="20" />
+            </div>
+            <div class="cfg-field">
+              <label for="fcfg-humi-max">예측 상한 (과습 도달 예상 시 팝업)</label>
+              <input type="number" id="fcfg-humi-max" min="0" max="100" step="1" value="70" />
+            </div>
+          </div>
+        </div>
+
+        <div class="cfg-metric-group">
+          <div class="cfg-metric-title">⚡ 소비 전력 예측 팝업 기준 (W)</div>
+          <div class="cfg-grid-two">
+            <div class="cfg-field">
+              <label for="fcfg-power-min">예측 하한 (0=꺼짐 허용, 상시부하 감시 시 지정)</label>
+              <input type="number" id="fcfg-power-min" min="0" step="5" value="0" />
+            </div>
+            <div class="cfg-field">
+              <label for="fcfg-power-max">예측 상한 (과전력 도달 예상 시 팝업)</label>
+              <input type="number" id="fcfg-power-max" min="5" step="10" value="250" />
+            </div>
+          </div>
+        </div>
+
+        <div class="cfg-modal-footer">
+          <span class="cfg-save-status" id="fcfg-save-status"></span>
+          <div class="cfg-footer-btns">
+            <button type="button" class="btn" id="btn-cancel-forecast-cfg">취소</button>
+            <button type="submit" class="btn btn-primary">저장 및 즉시 예측 반영</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Snapshot Full-Size Lightbox Modal -->
+  <div class="modal-backdrop" id="snapshot-preview-modal" hidden>
+    <div class="modal-card modal-card-wide" role="dialog" aria-modal="true" aria-labelledby="snap-modal-title">
+      <div class="modal-header">
+        <div>
+          <h3 id="snap-modal-title">모션 포착 스냅샷 원본 보기</h3>
+          <p class="panel-subtitle" id="snap-modal-meta"></p>
+        </div>
+        <button type="button" class="btn-close" id="btn-close-snap-modal" aria-label="닫기">✕</button>
+      </div>
+      <div class="snap-full-wrap">
+        <img id="snap-modal-img" alt="포착된 카메라 스냅샷" />
+      </div>
+      <div class="cfg-modal-footer">
+        <span></span>
+        <a id="snap-modal-download" href="#" download class="btn btn-primary">원본 이미지 저장</a>
+      </div>
+    </div>
+  </div>
+
+  <!-- Intruder Warning Center Popup Modal -->
+  <div class="modal-backdrop popup-alert-backdrop" id="intruder-popup-modal" hidden>
+    <div class="modal-card modal-card-popup intruder-modal-card" role="alertdialog" aria-modal="true" aria-labelledby="intruder-popup-title">
+      <div class="popup-alert-header">
+        <div class="popup-alert-icon">🚨</div>
+        <div class="popup-alert-head-text">
+          <span class="popup-kicker">JETSON ORIN NANO · SECURITY FACE ALERT</span>
+          <h3 id="intruder-popup-title">침입자 경고! 미등록 얼굴이 감지되었습니다!</h3>
+        </div>
+        <button type="button" class="btn-close" id="btn-close-intruder-popup" aria-label="닫기">✕</button>
+      </div>
+      <p class="popup-lead" id="intruder-popup-msg">
+        학습되지 않은 낯선 사람의 얼굴이 실시간 카메라에 포착되었습니다. 즉시 카메라 화면과 자동 저장된 스냅샷을 확인해 주세요.
+      </p>
+      <div class="intruder-preview-wrap">
+        <img id="intruder-popup-img" alt="침입자 포착 화면" />
+      </div>
+      <div class="popup-actions-footer">
+        <span class="strip-label" id="intruder-popup-time">감지 시각: --:--:--</span>
+        <div class="popup-right-btns">
+          <button type="button" class="btn btn-sm" id="btn-intruder-close-ok">확인</button>
+          <button type="button" class="btn btn-primary" id="btn-intruder-goto-cam">실시간 카메라 보기</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Floating Real-Time Toast Notification Stack -->
+  <div class="toast-container" id="alert-toast-container" aria-live="assertive" aria-atomic="false"></div>
+
+  <script src="/static/app.js?v=5.0.0"></script>
+</body>
+</html>

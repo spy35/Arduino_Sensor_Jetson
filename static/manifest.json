@@ -1,0 +1,18 @@
+{
+  "name": "Jetson 아두이노 센서 실시간 관제",
+  "short_name": "센서 관제",
+  "description": "NVIDIA Jetson Orin Nano 연결 아두이노 센서(온도·습도·모션·전류·전력) 실시간 원격 모니터링",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f5f7fa",
+  "theme_color": "#1a222e",
+  "lang": "ko",
+  "icons": [
+    {
+      "src": "/static/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

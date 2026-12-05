@@ -1,0 +1,23 @@
+# 개인정보 / 카메라 사진 / 외부 접속 주소
+faces/
+captures/
+public_url.txt
+
+# 실시간 센서 DB 및 백업 로그
+sensor_data.db
+sensor_data.db-wal
+sensor_data.db-shm
+sensor_backup.csv
+
+# 대용량 AI 모델 및 TensorRT 엔진 (기기 환경별 자동 생성/다운로드)
+models/
+*.pt
+*.onnx
+*.engine
+
+# Python 가상환경 및 캐시
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
